@@ -1036,9 +1036,7 @@ class CompatData:
                 os.sync()
 
             stale_builtins = [self.prefix_dir + "/drive_c/windows/system32/amd_ags_x64.dll",
-                              self.prefix_dir + "/drive_c/windows/syswow64/amd_ags_x64.dll",
-                              self.prefix_dir + "/drive_c/windows/system32/ir50_32.dll",
-                              self.prefix_dir + "/drive_c/windows/syswow64/ir50_32.dll" ]
+                              self.prefix_dir + "/drive_c/windows/syswow64/amd_ags_x64.dll" ]
             for builtin in stale_builtins:
                 if file_exists(builtin, follow_symlinks=False) and file_is_wine_builtin_dll(builtin):
                     log("Removing stale builtin " + builtin)
@@ -1851,6 +1849,7 @@ def default_compat_config():
                 "3513350", #Wuthering Waves
                 "3837340", #FINAL FANTASY VII
                 "3285880", #MONOMOOON
+                "356500", #STAR WARS Galactic Battlegrounds Saga (Xalia covers the name prompt on X11)
                 ]:
             ret.add("noxalia")
 
@@ -2001,6 +2000,8 @@ class Session:
                 "1580240",  # Rune Factory 4 Special (#843)
                 "3564740",  # Where Winds Meet (#829)
                 "4125930",  # Punishing: Gray Raven (#616)
+                "447040",  # Watch_Dogs 2 (#1011)
+                "3357650",  # PRAGMATA (#1015)
                 ]:
             self.env.setdefault("PROTON_SONY_AUTO_XINPUT", "0")
 
@@ -2037,8 +2038,9 @@ class Session:
                 "606880",  # Greedfall
                 "570940",  # Dark Souls Remastered
                 "278080", # Dynasty Wariors 8: Xtreme Legends Complete Edition
+                "447040",  # Watch_Dogs 2 (#1011)
                 ]:
-            self.env["PROTON_SONY_DUALSENSE_AS_DUALSHOCK4"] = "1"
+            self.env.setdefault("PROTON_SONY_DUALSENSE_AS_DUALSHOCK4", "1")
 
         # Some games only support DS4 v1
         if appid in [
@@ -2054,9 +2056,12 @@ class Session:
                 ]:
             self.env["WINE_DISABLE_EXE_ASLR"] = "1"
 
-        # Work around MH Wilds audio device quirk
+        # Work around MH Wilds audio device quirk. Other RE Engine games look
+        # for the same USB audio entries before opening the DualSense haptics
+        # endpoint. (#1015)
         if appid in [
                 "2246340", # Monster Hunter Wilds
+                "3357650", # PRAGMATA
                 ]:
             self.env["PROTON_ENABLE_MHWILDS_USB_AUDIO"] = "1"
 
@@ -2081,6 +2086,7 @@ class Session:
                 "2909400",  # Final Fantasy VII Rebirth
                 "2420110",  # Horizon Forbidden West Complete Edition
                 "2561580",  # Horizon Zero Dawn Remastered
+                "3357650",  # PRAGMATA (#1015)
                 ]:
             self.env.setdefault("PROTON_SONY_WINDOWS_DEVICE_NAMES", "1")
 
@@ -2861,6 +2867,10 @@ class Session:
             if (os.path.isdir(hdr_layer_dir) and
                     not nonzero(self.env.get("DISABLE_WINE_HDR_COLORSPACE_LAYER", "0"))):
                 append_to_env_str(self.env, "VK_ADD_LAYER_PATH", hdr_layer_dir, ":")
+                # The loader ignores VK_ADD_LAYER_PATH while VK_LAYER_PATH is
+                # set, as pressure-vessel does in the Steam runtime container.
+                if "VK_LAYER_PATH" in self.env:
+                    append_to_env_str(self.env, "VK_LAYER_PATH", hdr_layer_dir, ":")
                 self.env["WINE_HDR_COLORSPACE_LAYER"] = "1"
             # Set primary monitor if given
             if "PROTON_WAYLAND_MONITOR" in self.env:
