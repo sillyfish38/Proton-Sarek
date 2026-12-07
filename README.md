@@ -5,11 +5,13 @@ This repository contains the Proton patches used to make Proton-Sarek releases. 
 
 Proton-Sarek uses [DXVK-Sarek](https://github.com/pythonlover02/DXVK-Sarek). Check the repository for more information.
 
-You can pick DXVK-Sarek shader compilation method with `dxvk.shaderCompilationMethod` in `dxvk.conf`, or with the `DXVK_SHADER_COMPILATION_METHOD` environment variable. `dxvk.numShaderCompilerThreads` sets how many background threads whichever method is active gets to use, and `DXVK_ALL_CORES=1` is there for CPUs that need every core to get decent throughput.
+You can pick DXVK-Sarek shader compilation method with `dxvk.shaderCompilationMethod` in `dxvk.conf`, or with the `DXVK_SHADER_COMPILATION_METHOD` environment variable. The default (`dyasync`) may cause some rendering inaccuracies, set it to `none` if you want more accurate graphics, but this may increase stuttering. `dxvk.numShaderCompilerThreads` sets how many background threads whichever method is active gets to use, and `DXVK_ALL_CORES=1` is there for CPUs that need every core to get decent throughput.
 
 For any information related to **Frame Rate Limit, Device Filter**, **State Cache**, **Shader Compilation**, **Frame Pacing (low-latency mode)**, and debugging, see the [DXVK-Sarek readme](https://github.com/pythonlover02/DXVK-Sarek).
 
-[D7VK](https://github.com/WinterSnowfall/d7vk) (D3D7/6/5/3 support) features have been ported to DXVK-Sarek. To use the added D3D3, 5, 6 and 7 support in Proton-Sarek, you need the `PROTON_USE_D7VK=1` environment variable.
+[D7VK](https://github.com/WinterSnowfall/d7vk) (D3D7/6/5/3 support) features have been ported to DXVK-Sarek.
+
+D3D8 games use d8vk by default. Use `PROTON_NO_D8VK=1` to switch back to WineD3D. `PROTON_USE_WINED3D=1` also works. Same thing with D3D7/6/5/3 games: you can disable D7VK with the `PROTON_NO_D7VK=1` environment variable (or `PROTON_USE_WINED3D=1`).
 
 Original README below:
 
