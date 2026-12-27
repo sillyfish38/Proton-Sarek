@@ -25,6 +25,7 @@ from ctypes import CFUNCTYPE
 from ctypes import POINTER
 from ctypes import Structure
 from ctypes import addressof
+from ctypes import byref
 from ctypes import cast
 from ctypes import get_errno
 from ctypes import sizeof
@@ -32,6 +33,7 @@ from ctypes import c_int
 from ctypes import c_int64
 from ctypes import c_uint
 from ctypes import c_long
+from ctypes import c_ulong
 from ctypes import c_char_p
 from ctypes import c_void_p
 from ctypes import c_size_t
@@ -751,6 +753,59 @@ def remove_file_and_empty_parent_dirs(path):
             os.rmdir(parent)
             parent = os.path.dirname(parent)
 
+def find_entry_ignoring_case(parent, name):
+    """The name of an entry of parent that matches name without regard to case, or None."""
+    try:
+        entries = os.listdir(parent)
+    except OSError:
+        return None
+    if name in entries:
+        return name
+    for entry in sorted(entries):
+        if entry.lower() == name.lower():
+            return entry
+    return None
+
+def merge_dir_into(src, dst):
+    """Move the contents of directory src into directory dst, matching names
+    without regard to case, and remove src. dst keeps its own copy of a file
+    that both have."""
+    for entry in os.listdir(src):
+        src_entry = os.path.join(src, entry)
+        dst_name = find_entry_ignoring_case(dst, entry)
+        if dst_name is None:
+            os.rename(src_entry, os.path.join(dst, entry))
+            continue
+        dst_entry = os.path.join(dst, dst_name)
+        src_is_dir = os.path.isdir(src_entry) and not os.path.islink(src_entry)
+        dst_is_dir = os.path.isdir(dst_entry) and not os.path.islink(dst_entry)
+        if src_is_dir and dst_is_dir:
+            merge_dir_into(src_entry, dst_entry)
+        elif not src_is_dir and not dst_is_dir:
+            os.remove(src_entry)
+    os.rmdir(src)
+
+def merge_case_duplicate_dirs(parent, name):
+    """Directories of parent whose names differ from name only in case are one
+    directory for Wine, but two for programs that compare names without regard
+    to case, such as Steam when it moves a game to another library. Merge them
+    into the first one, and return its name (name if there is none)."""
+    try:
+        matches = sorted(entry for entry in os.listdir(parent)
+                         if entry.lower() == name.lower() and
+                            os.path.isdir(os.path.join(parent, entry)) and
+                            not os.path.islink(os.path.join(parent, entry)))
+    except OSError:
+        return name
+    if not matches:
+        return name
+    for other in matches[1:]:
+        try:
+            merge_dir_into(os.path.join(parent, other), os.path.join(parent, matches[0]))
+        except OSError as e:
+            log("Unable to merge %s into %s: %s" % (other, matches[0], e))
+    return matches[0]
+
 class Proton:
     def __init__(self, base_dir):
         self.base_dir = base_dir + "/"
@@ -1120,10 +1175,12 @@ class CompatData:
     def update_builtin_libs(self, dll_copy_patterns):
         dll_copy_patterns = dll_copy_patterns.split(',')
         prev_tracked_files = set()
-        with open(self.tracked_files_file, "r") as tracked_files:
+        # An existing prefix may have no tracking file until its first update.
+        with open(self.tracked_files_file, "a+") as tracked_files:
+            tracked_files.seek(0)
             for line in tracked_files:
                 prev_tracked_files.add(line.strip())
-        with open(self.tracked_files_file, "a") as tracked_files:
+
             for src_dir, _, files in os.walk(g_proton.default_pfx_dir):
                 rel_dir = src_dir.replace(g_proton.default_pfx_dir, "", 1).lstrip('/')
                 if len(rel_dir) > 0:
@@ -1267,24 +1324,31 @@ class CompatData:
 
     def setup_known_dlls(self):
         # A ddraw.dll that the game ships in its own folder (GOG's DDrawCompat
-        # for example) would be loaded in front of D7VK and can't work with it.
-        self.set_known_dll("ddraw", self.use_d7vk_ddraw)
+        # for example) would be loaded in front of D7VK or cnc-ddraw and can't
+        # work with it.
+        self.set_known_dll("ddraw", self.replaced_ddraw)
 
-    def setup_ddraw(self, use_d7vk):
+    def setup_ddraw(self, replacement):
+        """replacement is the 32-bit ddraw.dll to use instead of Wine's:
+        "d7vk", "cnc-ddraw" or None."""
         self.use_d7vk_ddraw = False
+        self.replaced_ddraw = False
         wine_ddraw64 = g_proton.arch_pe_dir("wine", False) + "ddraw.dll"
         wine_ddraw32 = g_proton.arch_pe_dir("wine", True) + "ddraw.dll"
-        d7vk_ddraw = g_proton.arch_pe_dir("wine/d7vk", True) + "ddraw.dll"
         system32_ddraw = "drive_c/windows/system32/ddraw.dll"
         syswow64_ddraw = "drive_c/windows/syswow64/ddraw.dll"
+        # D7VK forwards to this copy of Wine's ddraw.dll. It also marks a prefix
+        # whose ddraw.dll was replaced.
         syswow64_wine_ddraw = "drive_c/windows/syswow64/ddraw_.dll"
 
-        if not use_d7vk:
+        if not replacement:
             if file_exists(os.path.join(self.prefix_dir, syswow64_wine_ddraw), follow_symlinks=False):
                 self.remove_prefix_file(syswow64_ddraw)
                 self.remove_prefix_file(syswow64_wine_ddraw)
                 try_copy(wine_ddraw32, syswow64_ddraw, prefix=self.prefix_dir, link_debug=True)
             return
+
+        replacement_ddraw = g_proton.arch_pe_dir("wine/" + replacement, True) + "ddraw.dll"
 
         self.remove_prefix_file(syswow64_ddraw)
         self.remove_prefix_file(syswow64_wine_ddraw)
@@ -1292,16 +1356,17 @@ class CompatData:
         if not file_exists(os.path.join(self.prefix_dir, system32_ddraw), follow_symlinks=True):
             try_copy(wine_ddraw64, system32_ddraw, prefix=self.prefix_dir, link_debug=True)
 
-        if not file_exists(d7vk_ddraw, follow_symlinks=True):
-            log("D7VK requested but ddraw.dll was not found at %s" % d7vk_ddraw)
+        if not file_exists(replacement_ddraw, follow_symlinks=True):
+            log("%s requested but ddraw.dll was not found at %s" % (replacement, replacement_ddraw))
             try_copy(wine_ddraw32, syswow64_ddraw,
                     prefix=self.prefix_dir, link_debug=True)
             return
 
         try_copy(wine_ddraw32, syswow64_wine_ddraw, prefix=self.prefix_dir, link_debug=True)
-        try_copy(d7vk_ddraw, syswow64_ddraw, prefix=self.prefix_dir, link_debug=True)
+        try_copy(replacement_ddraw, syswow64_ddraw, prefix=self.prefix_dir, link_debug=True)
         append_to_env_str(g_session.env, "WINEDLLOVERRIDES", "ddraw=n,b", ";")
-        self.use_d7vk_ddraw = True
+        self.use_d7vk_ddraw = replacement == "d7vk"
+        self.replaced_ddraw = True
 
     def migrate_user_paths(self):
         #move winxp-style paths to vista+ paths. we can't do this in
@@ -1700,9 +1765,16 @@ class CompatData:
                                  track_file=tracked_files,
                                  link_debug=True)
 
-                remove_file_and_empty_parent_dirs(os.path.join(self.prefix_dir,
-                                                               "drive_c/windows/system32/DriverStore/FileRepository/igd_faux.inf_1/igdext64.dll"))
-                intc_store = "drive_c/windows/system32/driverstore/filerepository/igd_faux.inf_1"
+                # Use the case of the DriverStore that the prefix already has (the
+                # default prefix has "DriverStore" from wine.inf). Another case would
+                # be a second directory on case-sensitive file systems, Wine's setupapi
+                # then installs its drivers to both, and Steam can't move the game
+                # to another library (#1163). Merge such directories of older
+                # prefixes.
+                system32 = self.prefix_dir + "drive_c/windows/system32"
+                driver_store = merge_case_duplicate_dirs(system32, "driverstore")
+                file_repository = merge_case_duplicate_dirs(os.path.join(system32, driver_store), "filerepository")
+                intc_store = "drive_c/windows/system32/%s/%s/igd_faux.inf_1" % (driver_store, file_repository)
                 makedirs(os.path.join(self.prefix_dir, intc_store))
                 try_copy(g_proton.arch_pe_dir("wine/igdext", False) + "igdext64.dll",
                          intc_store,
@@ -1815,10 +1887,16 @@ def default_compat_config():
                 "212910", #Call of Duty: Black Ops II - Zombies
                 "499100", #Dark Parables: The Exiled Prince Collector's Edition (499100)
                 "1404090", #Trivia Tricks
+                "2230660", #Trivia Tricks Friend Pass
                 "2052410", #WITCH ON THE HOLY NIGHT
                 "789910", #Planet of the Apes: Last Frontier
                 "1183470", #Imperiums: Greek Wars
                 "876340", #VR Slots 3D
+                "373420", #Divinity: Original Sin - Enhanced Edition
+                "435150", #Divinity: Original Sin 2 - Definitive Edition
+                "470220", #UNO
+                "1157390", #King Arthur: Knight's Tale
+                "1281630", #Anno 1404 - History Edition
                 ]:
             ret.add("heapdelayfree")
 
@@ -1927,6 +2005,14 @@ def default_compat_config():
     # hack to force gamedrive compat_config always for umu
     if os.environ.get('UMU_ID', ''):
         ret.add("gamedrive")
+
+    if os.environ.get("UMU_ID", "") in [
+            "umu-w2bn", #Warcraft II: Battle.net Edition
+            "umu-war1", #Warcraft: Orcs & Humans
+            "umu-drtl", #Diablo
+            "umu-drtl2", #Diablo: Hellfire
+            ]:
+        ret.add("cncddraw")
 
     return ret
 
@@ -2335,6 +2421,23 @@ class Session:
             return default_value # logging enabled, return specified default when not found
         return False # logging disabled, all false
 
+    def launching_dosbox(self):
+        """
+        Return True if the program being launched is DOSBox (dosbox*.exe) and
+        it should be started fullscreen.
+        """
+        if os.environ.get("PROTON_DOSBOX_WINDOWED", "0") not in ("", "0"):
+            return False
+        if len(sys.argv) < 3:
+            return False
+        name = sys.argv[2].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if not (name.startswith("dosbox") and name.endswith(".exe")):
+            return False
+        for arg in sys.argv[3:] + self.cmdlineappend:
+            if arg.lower() in ("-fullscreen", "--fullscreen"):
+                return False
+        return True
+
     def launching_inno_setup_installer(self):
         """
         Return True if the program being launched is an Inno Setup installer
@@ -2393,6 +2496,42 @@ class Session:
 
         return app_config
 
+    def get_x11_window_manager(self):
+        """Returns the name of the window manager on the X server, None without one"""
+        try:
+            x11 = CDLL("libX11.so.6")
+        except OSError:
+            return None
+        x11.XOpenDisplay.restype = c_void_p
+        display = c_void_p(x11.XOpenDisplay(None))
+        if not display:
+            return None
+        # Xlib ends the process on an error otherwise.
+        ignore_errors = CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda display, event: 0)
+        x11.XSetErrorHandler(ignore_errors)
+        x11.XDefaultRootWindow.restype = c_ulong
+        x11.XInternAtom.restype = c_ulong
+
+        def get_property(window, name, bits):
+            kind, count, remaining = c_ulong(), c_ulong(), c_ulong()
+            width, data, value = c_int(), c_void_p(), None
+            atom = c_ulong(x11.XInternAtom(display, name, 0))
+            x11.XGetWindowProperty(display, c_ulong(window), atom, c_long(0), c_long(64), 0, c_ulong(0),
+                                   byref(kind), byref(width), byref(count), byref(remaining), byref(data))
+            if data:
+                if count.value and width.value == bits:
+                    if bits == 32:
+                        value = cast(data, POINTER(c_ulong))[0]
+                    else:
+                        value = cast(data, c_char_p).value.decode(errors="replace")
+                x11.XFree(data)
+            return value
+
+        window = get_property(x11.XDefaultRootWindow(display), b"_NET_SUPPORTING_WM_CHECK", 32)
+        name = get_property(window, b"_NET_WM_NAME", 8) if window else None
+        x11.XCloseDisplay(display)
+        return name
+
     def get_primary_monitor(self):
         try:
             result = subprocess.run(
@@ -2408,14 +2547,33 @@ class Session:
             print(f"Error: failed to run xrandr: {e}", file=sys.stderr)
             return None
 
+        output = primary = None
+        modes = {}
         for line in result.stdout.splitlines():
             # Example:
             # HDMI-A-1 connected primary 3840x2160+3840+0 ...
-            match = re.match(r"^(\S+)\s+connected\s+primary\b", line)
+            #    3840x2160     59.98*+
+            match = re.match(r"^(\S+)\s+connected\b(\s+primary\b)?", line)
             if match:
-                return match.group(1)
+                output = match.group(1)
+                if match.group(2):
+                    primary = output
+                continue
+            match = re.match(r"^\s+(\d+)x(\d+)\s.*?([\d.]+)\*", line)
+            if match:
+                modes[output] = (round(float(match.group(3))), int(match.group(1)) * int(match.group(2)))
 
-        return None
+        # xwayland-satellite, which runs the X11 programs on Niri, has no primary monitor to tell. It marks the
+        # monitor where an X11 window last had the focus, usually where Steam was when the game started. A game
+        # that a window rule opens on a faster monitor would be limited to the refresh rate of the slower one.
+        rate, pixels = modes.get(primary, (0, 0))
+        faster = [name for name in modes if modes[name][0] > rate and modes[name][1] >= pixels]
+        if primary and faster and self.get_x11_window_manager() == "xwayland-satellite":
+            best = max(faster, key=modes.get)
+            log("Using " + best + " as the primary monitor, " + primary + " is slower and only has the X11 focus.")
+            return best
+
+        return primary
 
     def init_session(self, update_prefix_files):
         self.env["WINEPREFIX"] = g_compatdata.prefix_dir
@@ -2534,6 +2692,11 @@ class Session:
             if self.env["PROTON_LOG"] != "1":
                 append_to_env_str(self.env, "WINEDEBUG", self.env["PROTON_LOG"], ",")
 
+        # DXVK and vkd3d-proton ask for the OpenXR runtime in every game. The native
+        # OpenXR loader prints errors when there is none, which is the normal case.
+        if not nonzero(self.env.get("PROTON_USE_EXTERNAL_VR", "")):
+            self.env.setdefault("XR_LOADER_DEBUG", "none")
+
         # Enable wine-nvml by default on Nvidia (experimental)
         if utilities.is_driver_loaded({'nvidia'}):
             self.compat_config.add("nvml")
@@ -2548,6 +2711,7 @@ class Session:
         self.check_environment("PROTON_DXVK_D3D8", "dxvkd3d8") # d8vk is now the default, kept for compatibility
         self.check_environment("PROTON_NO_D8VK", "nod8vk")
         self.check_environment("PROTON_NO_D7VK", "nod7vk")
+        self.check_environment("PROTON_USE_CNC_DDRAW", "cncddraw")
         self.check_environment("PROTON_NO_D3D11", "nod3d11")
         self.check_environment("PROTON_NO_D3D10", "nod3d10")
         self.check_environment("PROTON_NO_ESYNC", "noesync")
@@ -3267,7 +3431,14 @@ class Session:
             else:
                 argv = [g_proton.wine_bin, "c:\\windows\\system32\\steam.exe"]
 
-        rc = self.run_proc(adverb + argv + sys.argv[2:] + self.cmdlineappend)
+        cmdlineappend = list(self.cmdlineappend)
+        if self.launching_dosbox():
+            # DOSBox games start in a small window unless their dosbox.conf says otherwise
+            # (Warcraft: Orcs & Humans); -fullscreen uses the conf's fullresolution setting.
+            log("Launching DOSBox, adding -fullscreen (PROTON_DOSBOX_WINDOWED=1 keeps the window).")
+            cmdlineappend.append("-fullscreen")
+
+        rc = self.run_proc(adverb + argv + sys.argv[2:] + cmdlineappend)
 
         if remote_debug_proc:
             remote_debug_proc.kill()
@@ -3322,8 +3493,13 @@ if __name__ == "__main__":
 
     # 32-bit ddraw (D3D7/6/5/3) uses D7VK unless disabled, or wined3d is requested.
     # PROTON_USE_D7VK is no longer needed; D7VK proxies DirectDraw-only calls to Wine's ddraw.
-    g_compatdata.setup_ddraw("wined3d" not in g_session.compat_config and
-            "nod7vk" not in g_session.compat_config)
+    # cnc-ddraw replaces it for the 2D DirectDraw games that need it.
+    if "cncddraw" in g_session.compat_config:
+        g_compatdata.setup_ddraw("cnc-ddraw")
+    elif "wined3d" in g_session.compat_config or "nod7vk" in g_session.compat_config:
+        g_compatdata.setup_ddraw(None)
+    else:
+        g_compatdata.setup_ddraw("d7vk")
 
     #determine mode
     rc = 0
